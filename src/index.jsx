@@ -6,6 +6,7 @@ import reducers from "./reducers";
 import { createRoot } from 'react-dom/client';
 import './index.css';
 import App from './App';
+import ErrorBoundary from './Components/ErrorBoundary/ErrorBoundary';
 import { Amplify } from "aws-amplify";
 import { fetchAuthSession } from "aws-amplify/auth";
 import awsExports from "./aws-exports";
@@ -35,6 +36,8 @@ const root = createRoot(container);
 
 root.render(
     <Provider store={store}>
+        <ErrorBoundary>
             <App />
+        </ErrorBoundary>
     </Provider>
 );
