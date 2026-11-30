@@ -17,6 +17,8 @@ export const addProcessingStatus = (payload) => {
             }).response;
         } catch (err) {
             console.log("Error creating new processing status: ", err);
+            // Without a status row the UI can never learn the outcome, so let the caller fail fast.
+            throw err;
         }
     }
 }

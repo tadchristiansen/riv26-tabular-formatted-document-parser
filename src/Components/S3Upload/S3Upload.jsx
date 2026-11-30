@@ -30,6 +30,10 @@ import {enqueueAppNotification} from "../../actions/notificationActions";
 
 
 
+// Longer than the backend Lambda timeout (300s) plus one status poll (30s), so the UI
+// never waits forever if the backend dies without reporting a status.
+const PROCESSING_TIMEOUT_MS = 7 * 60 * 1000;
+
 const TextOnlyTooltip = styled(({ className, ...props }) => (
     <Tooltip {...props} classes={{ popper: className }} />
 ))({
@@ -56,6 +60,7 @@ class S3Upload extends Component {
             isProcessing: false,
             loadingProgress: 0,
             loadingInterval: null,
+            processingTimeout: null,
             displaySpecificPages: false,
             pageOption: "all",
             pageFilter: "none",
@@ -95,16 +100,21 @@ class S3Upload extends Component {
         })
     }
 
+    componentWillUnmount() {
+        this.clearTimers();
+    }
+
+    clearTimers = () => {
+        const {loadingInterval, processingTimeout} = this.state;
+        clearInterval(loadingInterval);
+        clearTimeout(processingTimeout);
+    }
+
     componentDidUpdate(prevProps) {
         if (this.props.isProcessingFinished !== prevProps.isProcessingFinished) {
             if (this.props.isProcessingFinished) {
-                const {loadingInterval} = this.state;
                 const {clearProcessingState} = this.props;
-                clearInterval(loadingInterval);
-                // set loadingProgess
-                this.setState({
-                    loadingProgress: 100,
-                });
+                this.clearTimers();
                 this.setState({
                     isProcessing: false,
                     loadingProgress: 0,
@@ -114,10 +124,9 @@ class S3Upload extends Component {
         }
 
         if (this.props.status !== prevProps.status) {
-            if (this.props.status.status === "Error") {
-                const {loadingInterval} = this.state;
+            if (this.props.status?.status === "Error") {
                 const {clearProcessingState, enqueueAppNotification, processingFinished} = this.props;
-                clearInterval(loadingInterval);
+                this.clearTimers();
                 this.setState({
                     loadingProgress: 0,
                     isProcessing: false,
@@ -128,7 +137,7 @@ class S3Upload extends Component {
                 enqueueAppNotification({type: "error", message: "File processing error occurred: " + this.props.status.errorMessage});
             } else {
                 this.setState({
-                    status: this.props.status.status,
+                    status: this.props.status?.status,
                 })
             }
         }
@@ -163,71 +172,85 @@ class S3Upload extends Component {
         e.preventDefault();
         const {initiateProcessing, addProcessingStatus, updateProcessingStatus} = this.props;
         const {pageOption} = this.state;
-        initiateProcessing();
-        const confidence = parseInt(document.getElementById("confidence").value);
-        let pages = [];
-        if (pageOption !== "all") {
-            let pageInput = document.getElementById("pages").value.split(",");
-            pages = this.formatPages(pageInput);
-        }
-        const visibility = 'protected';
         const selectedFile = document.getElementById("fileUpload").files;
         if (!selectedFile.length) {
             return alert("Please choose a file to upload first!");
         }
+        const confidence = parseInt(document.getElementById("confidence").value);
+        if (isNaN(confidence) || confidence < 0 || confidence > 100) {
+            return alert("Please enter a confidence value between 0 and 100.");
+        }
+        let pages = [];
+        if (pageOption !== "all") {
+            let pageInput = document.getElementById("pages").value.split(",");
+            pages = this.formatPages(pageInput);
+            if (!pages.length) {
+                return alert("Please enter valid page numbers, for example 1-6,9,11.");
+            }
+        }
+        const visibility = 'protected';
+        initiateProcessing();
         this.setState({
             isProcessing: true,
-            state: "Uploading",
+            status: "Uploading",
         })
         const file = selectedFile[0];
         const fileName = file.name;
-        let info;
+        // Use the real extension (text after the last dot) so names such as "a.b.pdf" work.
         const [, , , extension] = /([^.]+)(\.(\w+))?$/.exec(fileName);
-        const mimeType = fileName.slice(fileName.indexOf('.')+1);
+        const mimeType = (extension || "").toLowerCase();
         const keyName = uuid().concat("_").concat(fileName.replace(/\.[^/.]+$/, "")).concat("-" + mimeType);
-        const key = `${keyName}${extension && '.'}${extension}`;
-        addProcessingStatus({id: key, status: "Uploading", expirationTime: Math.floor(new Date().getTime()/1000.0) + 604800});
+        // The table matches finished files to this key, so keep the extension in the same case as keyName.
+        const key = `${keyName}.${mimeType}`;
         const thisState = this;
-        uploadData({
-            key: key,
-            data: file,
-            options: {
-                accessLevel: visibility,
-                onProgress({ transferredBytes, totalBytes }) {
-                    if (totalBytes && ((transferredBytes/totalBytes)*100) <= 50) {
-                        thisState.setState({
-                            loadingProgress: (transferredBytes/totalBytes)*100,
-                        });
-                    }
+        this.currentFileKey = key;
+        try {
+            await addProcessingStatus({id: key, status: "Uploading", expirationTime: Math.floor(new Date().getTime()/1000.0) + 604800});
+            const result = await uploadData({
+                key: key,
+                data: file,
+                options: {
+                    accessLevel: visibility,
+                    onProgress({ transferredBytes, totalBytes }) {
+                        if (totalBytes && ((transferredBytes/totalBytes)*100) <= 50) {
+                            thisState.setState({
+                                loadingProgress: (transferredBytes/totalBytes)*100,
+                            });
+                        }
+                    },
                 },
-            },
-        }).result.then(
-            (result) => {
-                info = {
-                    key: result.key,
-                    keyName: keyName, 
-                    confidence: confidence,
-                    pages: pages,
-                    file_type: mimeType
-                }
-                updateProcessingStatus({id: key, status: "Processing"});
-                return uploadData({
-                    key: `file_info/${keyName}.json`,
-                    data: JSON.stringify(info),
-                    options: { accessLevel: visibility, contentType: 'json' },
-                }).result;
-            },
-            (err) => {
-                updateProcessingStatus({id: key, status: "Error", errorMessage: "File processing error occurred: " + err.message});
-                return alert('Error uploading file: ', err.message);
+            }).result;
+            const info = {
+                key: result.key,
+                keyName: keyName,
+                confidence: confidence,
+                pages: pages,
+                file_type: mimeType
             }
-        ).then(() => {
+            await updateProcessingStatus({id: key, status: "Processing"});
+            await uploadData({
+                key: `file_info/${keyName}.json`,
+                data: JSON.stringify(info),
+                options: { accessLevel: visibility, contentType: 'json' },
+            }).result;
             this.setProcessingTimeout();
             this.setState({
                 displayFileOptions: false,
                 fileName: "",
             });
-        });
+        } catch (err) {
+            // Any failure while starting the job must end the loading state. The Error
+            // status flows through componentDidUpdate, which resets the UI and notifies the user.
+            console.log("Error starting file processing: ", err);
+            updateProcessingStatus({id: key, status: "Error", errorMessage: (err && err.message) || "Could not start processing"});
+        }
+    }
+
+    handleProcessingTimeout = () => {
+        const {updateProcessingStatus} = this.props;
+        if (this.currentFileKey) {
+            updateProcessingStatus({id: this.currentFileKey, status: "Error", errorMessage: "Processing timed out. Please try again."});
+        }
     }
 
     formatPages = (pageInput) => {
@@ -238,6 +261,9 @@ class S3Upload extends Component {
             if (rangeIndex !== -1) {
                 let rangeStart = Number(value.substring(0, rangeIndex));
                 let rangeEnd = Number(value.substring(rangeIndex+1, value.length));
+                if (!Number.isInteger(rangeStart) || !Number.isInteger(rangeEnd)) {
+                    continue;
+                }
                 for (let i = rangeStart; i < rangeEnd+1; i++) {
                     if (this.passesFilter(i)) {
                         pageArray.push(i.toString());
@@ -245,7 +271,7 @@ class S3Upload extends Component {
                 }
             } else {
                 let num = Number(value);
-                if (this.passesFilter(num)) {
+                if (Number.isInteger(num) && this.passesFilter(num)) {
                     pageArray.push(num.toString());
                 }
             }
@@ -267,8 +293,10 @@ class S3Upload extends Component {
 
     setProcessingTimeout = () => {
         let loadingInterval = window.setInterval(setProgressBar, 4800);
+        const processingTimeout = window.setTimeout(this.handleProcessingTimeout, PROCESSING_TIMEOUT_MS);
         this.setState({
             loadingInterval: loadingInterval,
+            processingTimeout: processingTimeout,
         })
         const that = this;
         function setProgressBar() {
